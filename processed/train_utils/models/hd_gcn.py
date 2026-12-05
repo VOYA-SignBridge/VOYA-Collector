@@ -228,6 +228,9 @@ class HandGCNModel(SignLanguageModel):
         return P
 
     def encode(self, x_btd: torch.Tensor) -> torch.Tensor:
+        return self._encode_temporal(self._encode_spatial(x_btd))
+
+    def _encode_spatial(self, x_btd: torch.Tensor) -> torch.Tensor:
         if x_btd.ndim != 3:
             raise RuntimeError(f"Expected 3D tensor [B,T,D], got {x_btd.shape}")
 
@@ -252,9 +255,9 @@ class HandGCNModel(SignLanguageModel):
             x_part = gcn_layer(x_part, part_adjs)
 
         # 5. Global Node Pooling (Mean over 12 part nodes)
-        x_temporal = x_part.mean(dim=1)
-        x_temporal = x_temporal.reshape(B, T, self.gcn_channels)
+        return x_part.mean(dim=1).reshape(B, T, self.gcn_channels)
 
+    def _encode_temporal(self, x_temporal: torch.Tensor) -> torch.Tensor:
         # 6. Temporal Convolution
         x_temporal = x_temporal.permute(0, 2, 1)
         x_temporal = torch.relu(self.temporal_conv1(x_temporal))

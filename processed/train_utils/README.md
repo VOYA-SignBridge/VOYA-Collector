@@ -63,6 +63,101 @@ python -m unittest processed.train_utils.test_hd_gcn_lite -v
 The real conversion/reload test is skipped if `litert_torch` is absent. Exporter
 test doubles verify control flow only and do not prove TFLite compatibility.
 
+## HD-GCN Lite 30 frame
+
+Trong WSL, kích hoạt môi trường LiteRT rồi chạy từ thư mục gốc repo. Ví dụ
+với bộ chia Bảng chữ cái đã chuẩn bị:
+
+```bash
+split_dir=processed/splits/operational/newdata-20261019-bang-chu-cai
+python -m processed.train_utils.train_tcn \
+  --model_type hdgcn_lite_30frames \
+  --train_csv "$split_dir/train.csv" --val_csv "$split_dir/val.csv" \
+  --test_csv "$split_dir/test.csv" --features_root dataset/features \
+  --dialect bang-chu-cai --epochs 2 --device cuda \
+  --out_dir processed/train_utils/outputs/wsl-bang-chu-cai-30frames-smoke
+```
+
+Đổi `--epochs 2` thành `--epochs 80` sau khi lượt chạy thử xuất thành công.
+Với Hòa đê, đổi hậu tố của `split_dir` và `--dialect` thành `hoa-de`, rồi
+chọn thư mục kết quả riêng.
+
+Loader đọc `.npz` 60 frame như cũ, sau đó lấy 30 frame rải đều từ đầu đến
+cuối clip cho cả train, validation và test. Bản Lite cũ vẫn dùng 60 frame.
+Model mới xuất `.tflite` trực tiếp với input float32 `[1, 30, 126]`. Metadata
+ghi chỉ số frame gốc tại `training_contract.preprocess_contract.temporal_sampling`;
+ứng dụng dùng đúng các chỉ số đó và giữ cùng cách tiền xử lý tọa độ.
+Việc rút mẫu trên toàn clip không tự rút ngắn thời gian thu camera.
+
+## HD-GCN Lite 60 frame với hướng lòng bàn tay
+
+Dùng `--model_type hdgcn_lite_palm` thay cho `hdgcn_lite` trong lệnh train
+60 frame, và đặt `--out_dir` riêng. Ví dụ chạy thử Bảng chữ cái trên WSL:
+
+```bash
+split_dir=processed/splits/operational/newdata-20261019-bang-chu-cai
+VOYA_FEATURE_VERSION=v1 python -m processed.train_utils.train_tcn \
+  --model_type hdgcn_lite_palm \
+  --train_csv "$split_dir/train.csv" --val_csv "$split_dir/val.csv" \
+  --test_csv "$split_dir/test.csv" --features_root dataset/features \
+  --dialect bang-chu-cai --epochs 2 --device cuda \
+  --out_dir processed/train_utils/outputs/wsl-bang-chu-cai-palm-smoke
+```
+
+Model giữ đầu vào TFLite float32 `[1, 60, 126]`. Trong mỗi frame, model tự
+tính hai vector pháp tuyến có dấu từ cổ tay (0), gốc ngón trỏ (5) và gốc
+ngón út (17). Sáu giá trị được chiếu qua một lớp tuyến tính và cộng vào
+đặc trưng GCN trước tích chập thời gian. Không cần sửa `.npz` hay tính sáu
+giá trị đó ở phía ứng dụng. Tiền xử lý tọa độ và thứ tự hai tay vẫn phải
+khớp với lúc train.
+
+Với `v1`, XY và Z có thang khác nhau, nên vector là tín hiệu gần đúng của
+hướng lòng bàn tay. Dùng cùng bộ chia, feature version và cấu hình train
+khi so sánh với bản gốc; ưu tiên xem các lớp dễ nhầm do hướng bàn tay.
+
+## Model mobile TensorFlow/Keras
+
+`models/tensorflow_hand_model.py` nhận landmarks `[batch, 60, 126]` và dùng các
+khối MobileNetV2 theo thời gian. Cấu hình mặc định thêm pháp tuyến lòng bàn tay
+có dấu và khoảng cách giữa các mốc ngón tay theo tỷ lệ với bề rộng lòng bàn tay.
+Model giữ tiền xử lý `hands126_v1`; dữ liệu đầu vào vẫn là `sequence` từ NPZ.
+
+Trong WSL, từ thư mục gốc repo, dùng môi trường riêng:
+
+```bash
+python3 -m venv ~/.venvs/voya-tensorflow
+source ~/.venvs/voya-tensorflow/bin/activate
+python -m pip install 'tensorflow[and-cuda]==2.20.0'
+
+python -m processed.train_utils.train_tcn \
+  --model_type tensorflow_hand_model \
+  --split-dir processed/splits/operational/newdata-20261019-bang-chu-cai \
+  --epochs 45
+```
+
+Chọn `--model_type tensorflow_hand_model` để train cấu hình mặc định một lượt
+trên split vận hành có `split_metadata.json`. Thêm `--study --epochs 30` để
+chạy lại sáu cấu hình ban đầu, hoặc `--config-from /đường/dẫn/study.json` để
+train một cấu hình từ báo cáo cũ hoặc từ `training_study.json` của chế độ
+`--train-only`. Test chỉ dùng sau khi đã chọn cấu hình. Split hiện
+tại chia theo mẫu, không tách người ký. Dùng `--device cpu` để chạy trên CPU.
+Có thể đổi `--split-dir` sang bộ khác, ví dụ `newdata-20261019-hoa-de`.
+
+Output mặc định nằm trong `processed/train_utils/outputs/tf-mobile-<split>-<ngày_giờ>`.
+Sau khi train và xuất thành công, thư mục có đúng hai file. `model_float16.tflite`
+là model tốt nhất theo validation, xuất bằng `tf.lite.TFLiteConverter` với toán tử
+TFLite tích hợp. `index_to_label.json` ánh xạ chỉ số đầu ra sang nhãn.
+Model nhận float32 `[1, 60, 126]` và trả về logits float32 `[1, số_nhãn]`.
+Kết quả các lượt được in trên terminal.
+
+Để kiểm tra đầu ra TFLite và đo latency CPU WSL, cài thêm
+`python -m pip install 'ai-edge-litert==2.2.0'` rồi thêm `--verify-tflite` vào
+lệnh train. `--train-only` giữ `model.keras` và `training_study.json` để xuất
+sau. Dùng `--export-from <thư_mục_output>` với cùng `--split-dir` để xuất từ
+hai file đó. Gói kiểm thử cũng dùng
+LiteRT để mở file, chạy bằng
+`python -m unittest processed.train_utils.test_tensorflow_hand_model -v`.
+
 ## Prerequisites
 - Python 3.10+ (khuyến nghị) để cài dependency ổn định nhất.
 - Nếu bạn chỉ train từ feature `.npz` đã có sẵn thì Python 3.8 vẫn chạy được code, nhưng nhiều wheel (numpy/matplotlib/mediapipe) có thể không còn hỗ trợ đầy đủ.

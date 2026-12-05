@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -10,16 +11,21 @@ import random
 import re
 import shutil
 import sys
-from dataclasses import dataclass, asdict
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
-from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from functools import wraps
+from importlib.util import find_spec
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from torch.utils.data import DataLoader
+
+if TYPE_CHECKING:
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader
 
 
 def pick_device() -> str:
@@ -37,6 +43,8 @@ def pick_device() -> str:
     a newer wheel. Until then, falling back to CPU trains slowly but finishes;
     the alternative is a job that always crashes.
     """
+    import torch
+
     if not torch.cuda.is_available():
         return "cpu"
     try:
@@ -143,23 +151,13 @@ except Exception:
         split_common_and_profile_labels,
     )
 
-try:
-    # When run as module: python -m processed.train_utils.train_tcn
-    from .dataset_loader import NPZSignDataset # type: ignore
-except Exception:  # pragma: no cover
-    # When run as script: python processed/train_utils/train_tcn.py
-    import sys
-    from pathlib import Path as _P
-    sys.path.append(str(_P(__file__).resolve().parents[2]))
-    from processed.train_utils.dataset_loader import NPZSignDataset # type: ignore
-
 # Ở NGOÀI khối try/except trên, và đó không phải chi tiết vặt: bản trước lỡ đặt
 # nó trong nhánh `except`, nên chạy bằng `python -m` (nhánh `try` thành công)
 # thì hai tên này không bao giờ được nạp — `NameError` ngay lúc dựng checkpoint,
 # tức sau khi đã huấn luyện xong. Bộ kiểm đơn vị không thấy vì không cái nào
 # chạy `main()`; smoke đầu-cuối bắt được ngay lượt đầu.
 from processed.train_utils.label_mapping import (  # noqa: E402
-    CHECKPOINT_MAPPING_KEY, build_checkpoint_mapping,
+    CHECKPOINT_MAPPING_KEY, build_checkpoint_mapping, consume_declared, partitions_agree,
 )
 
 try:
@@ -170,16 +168,8 @@ try:
 except Exception:
     _TrackingClient = None  # type: ignore
 
-try:
-    from .models import get_model_class  # type: ignore
-except Exception:
-    try:
-        from processed.train_utils.models import get_model_class  # type: ignore
-    except Exception:
-        get_model_class = None  # models not available yet
-
-
 EXPECTED_FEATURE_DIM = 126
+TENSORFLOW_MODEL_TYPE = "tensorflow_hand_model"
 
 
 def _git_commit_hash() -> str:
@@ -354,6 +344,8 @@ def set_seed(seed: int, *, strict: bool = False, mode: str = "strict") -> dict:
     has been allocated; scripts/verify_determinism.py sets it in the child
     environment before launching.
     """
+    import torch
+
     os.environ.setdefault("PYTHONHASHSEED", str(seed))
     random.seed(seed)
     np.random.seed(seed)
@@ -412,6 +404,8 @@ def set_seed(seed: int, *, strict: bool = False, mode: str = "strict") -> dict:
 
 
 def _seed_worker(worker_id: int) -> None:
+    import torch
+
     worker_seed = torch.initial_seed() % 2**32
     np.random.seed(worker_seed)
     random.seed(worker_seed)
@@ -432,7 +426,7 @@ class TrainConfig:
     kernel_size: int = 5
     seed: int = 42
     patience: int = 10
-    device: str = pick_device()
+    device: str = field(default_factory=pick_device)
     num_workers: int = 0
     out_dir: Path = Path(__file__).resolve().parents[1] / "train_utils" / "outputs"
 
@@ -460,6 +454,8 @@ def infer_input_dim(csv_path: Path, *, scan_limit: int = 0) -> int:
 
     If scan_limit == 0, scans the whole dataset. Otherwise scans up to scan_limit samples.
     """
+    from processed.train_utils.dataset_loader import NPZSignDataset
+
     ds = NPZSignDataset(csv_path, to_tensor=True)
     n = len(ds)
     if n == 0:
@@ -481,6 +477,8 @@ def infer_input_dim_with_overrides(
     label_to_index_json: Optional[Path] = None,
     scan_limit: int = 0,
 ) -> int:
+    from processed.train_utils.dataset_loader import NPZSignDataset
+
     ds = NPZSignDataset(csv_path, root=features_root, label_to_index_json=label_to_index_json, to_tensor=True)
     n = len(ds)
     if n == 0:
@@ -507,7 +505,13 @@ def build_loader(
     class_uid_to_target_idx: Optional[Dict[str, int]] = None,
     feature_dim: Optional[int] = None,
     seed: int = 42,
+    seq_len: Optional[int] = None,
 ) -> DataLoader:
+    import torch
+    from torch.utils.data import DataLoader
+
+    from processed.train_utils.dataset_loader import NPZSignDataset, STORED_SEQ_LEN
+
     ds = NPZSignDataset(
         csv_path,
         root=features_root,
@@ -515,6 +519,7 @@ def build_loader(
         class_uid_to_target_idx=class_uid_to_target_idx,
         to_tensor=True,
         augment_fn=augment_fn,
+        output_seq_len=STORED_SEQ_LEN if seq_len is None else seq_len,
     )
     g = torch.Generator()
     g.manual_seed(int(seed))
@@ -795,6 +800,9 @@ def _filter_rows_with_existing_features(
 
 
 def train_one_epoch(model: nn.Module, loader: DataLoader, opt: torch.optim.Optimizer, device: str) -> Tuple[float, float]:
+    import torch
+    from torch import nn
+
     model.train()
     total_loss = 0.0
     total_acc = 0.0
@@ -819,8 +827,22 @@ def train_one_epoch(model: nn.Module, loader: DataLoader, opt: torch.optim.Optim
     return total_loss / n, total_acc / n
 
 
-@torch.no_grad()
+def _torch_no_grad(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        import torch
+
+        with torch.no_grad():
+            return fn(*args, **kwargs)
+
+    return wrapped
+
+
+@_torch_no_grad
 def evaluate(model: nn.Module, loader: DataLoader, device: str, num_classes: int) -> Tuple[float, float, float]:
+    import torch
+    from torch import nn
+
     model.eval()
     criterion = nn.CrossEntropyLoss()
     total_loss = 0.0
@@ -845,7 +867,7 @@ def evaluate(model: nn.Module, loader: DataLoader, device: str, num_classes: int
     return total_loss / n, total_acc / n, mf1
 
 
-@torch.no_grad()
+@_torch_no_grad
 def evaluate_with_handedness(
     model: nn.Module,
     loader: DataLoader,
@@ -858,6 +880,9 @@ def evaluate_with_handedness(
     Returns:
         (loss, accuracy, macro_f1, handedness_metrics)
     """
+    import torch
+    from torch import nn
+
     model.eval()
     criterion = nn.CrossEntropyLoss()
     total_loss = 0.0
@@ -923,7 +948,7 @@ def evaluate_with_handedness(
 
     return total_loss / n, total_acc / n, mf1, hand_metrics
 
-@torch.no_grad()
+@_torch_no_grad
 def compute_test_evaluation(
     model: nn.Module,
     loader: DataLoader,
@@ -940,6 +965,8 @@ def compute_test_evaluation(
     Returned structure is JSON-serializable and goes into the metrics-file
     "final" record so the trainer can persist it for the Step 7 UI.
     """
+    import torch
+
     model.eval()
     cm = [[0] * num_classes for _ in range(num_classes)]
     all_probs: List[np.ndarray] = []
@@ -1012,6 +1039,8 @@ def measure_model_efficiency(
     import copy
     import time as _time
 
+    import torch
+
     cpu_model = copy.deepcopy(model).to("cpu").eval()
     param_count = sum(p.numel() for p in cpu_model.parameters())
     trainable_count = sum(p.numel() for p in cpu_model.parameters() if p.requires_grad)
@@ -1078,6 +1107,9 @@ def build_checkpoint(
     contract_extra: Optional[Dict[str, object]] = None,
     idx_to_label_rich: Optional[Dict[int, Dict[str, object]]] = None,
 ):
+    from processed.train_utils.dataset_loader import STORED_SEQ_LEN, uniform_frame_indices
+
+    seq_len = getattr(model, "seq_len", STORED_SEQ_LEN)
     ckpt = {
         "schema_version": "1.0",
 
@@ -1107,7 +1139,7 @@ def build_checkpoint(
         # 126-dim — a contract the loader would then fail to satisfy.
         "feature_dim": int(in_dim),
 
-        "seq_len": 60,
+        "seq_len": seq_len,
 
         "num_classes": num_classes,
 
@@ -1147,7 +1179,7 @@ def build_checkpoint(
             "coordinate_space": "mediapipe_normalized",
             "coordinate_order": "xyz",
             "frontend_mirroring": "visual_only",
-            "expects_strict_shape": [60, int(in_dim)],
+            "expects_strict_shape": [seq_len, int(in_dim)],
         },
 
         "metrics": {
@@ -1158,12 +1190,36 @@ def build_checkpoint(
 
         "created_at": stamp,
     }
+    if seq_len != STORED_SEQ_LEN:
+        ckpt["preprocess_contract"]["temporal_sampling"] = {
+            "method": "uniform_nearest",
+            "source_frames": STORED_SEQ_LEN,
+            "target_frames": seq_len,
+            "frame_indices_zero_based": uniform_frame_indices(STORED_SEQ_LEN, seq_len),
+        }
     if contract_extra:
         ckpt.update(contract_extra)
     return ckpt
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train a TCN classifier on NPZ sign-sequence features.")
+    selector = argparse.ArgumentParser(add_help=False)
+    selector.add_argument(
+        "--model_type",
+        default="tcn",
+        choices=["tcn", "cnn", "lstm", "bigru_attention", "hdgcn", "hdgcn_lite",
+                 "hdgcn_lite_30frames", "hdgcn_lite_palm", TENSORFLOW_MODEL_TYPE],
+        help="Model architecture. HD-GCN Lite and TensorFlow export TFLite. Default: tcn",
+    )
+    selected, _ = selector.parse_known_args()
+    if selected.model_type == TENSORFLOW_MODEL_TYPE:
+        _train_tensorflow(selector)
+        return
+
+    parser = argparse.ArgumentParser(
+        parents=[selector],
+        description="Train a classifier on NPZ sign-sequence features.",
+        epilog=f"Use --model_type {TENSORFLOW_MODEL_TYPE} --help for TensorFlow options.",
+    )
     try:
         from train_model.dataset_versioning import get_splits_dir
         default_root = get_splits_dir()
@@ -1235,13 +1291,6 @@ def main() -> None:
         type=str,
         default="",
         help="Optional output tag. If omitted, auto-generated from subset (e.g. dialect).",
-    )
-    parser.add_argument(
-        "--model_type",
-        type=str,
-        default="tcn",
-        choices=["tcn", "cnn", "lstm", "bigru_attention", "hdgcn", "hdgcn_lite"],
-        help="Model architecture. hdgcn_lite exports TFLite directly; others save .pt. Default: tcn",
     )
     parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument(
@@ -1324,7 +1373,7 @@ def main() -> None:
     # pick_device(), not torch.cuda.is_available(): the latter says "there is a
     # working driver", not "this torch build has kernels for this chip". See
     # pick_device's docstring — a wheel without the card's sm_ arch dies mid-run.
-    parser.add_argument("--device", type=str, default=pick_device())
+    parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--num_workers", type=int, default=0)
     parser.add_argument("--out_dir", type=Path, default=Path(__file__).resolve().parent / "outputs")
     parser.add_argument("--run_diagnostics", action="store_true", help="Run signer diversity, imbalance, and sequence length diagnostics after training")
@@ -1347,7 +1396,13 @@ def main() -> None:
         help="Attach tracking to an existing experiment ID instead of creating a new one.",
     )
     args = parser.parse_args()
-    export_as_tflite = args.model_type == "hdgcn_lite"
+    import torch
+
+    from processed.train_utils.dataset_loader import NPZSignDataset, STORED_SEQ_LEN
+
+    if args.device is None:
+        args.device = pick_device()
+    export_as_tflite = args.model_type in ("hdgcn_lite", "hdgcn_lite_30frames", "hdgcn_lite_palm")
     if export_as_tflite:
         from processed.train_utils.export_tflite import require_litert_torch
         # Fail before training if the optional export environment is missing.
@@ -1800,10 +1855,9 @@ def main() -> None:
         num_classes = max(label_set) + 1 if label_set else 1
 
     # Create model from registry (unified for all architectures)
-    if get_model_class is None:
-        raise RuntimeError("Models registry not available. Check processed/train_utils/models/__init__.py")
-
     try:
+        from processed.train_utils.models import get_model_class
+
         model_class = get_model_class(args.model_type)
         # A single superset dict for every architecture: each model's
         # from_config() only reads the keys it knows via config.get(key,
@@ -1832,12 +1886,14 @@ def main() -> None:
     except Exception as e:
         raise RuntimeError(
             f"Failed to load model '{args.model_type}': {e}\n"
-            f"Supported models: tcn, cnn, lstm, bigru_attention, hdgcn, hdgcn_lite"
+            "Supported models: tcn, cnn, lstm, bigru_attention, hdgcn, hdgcn_lite, "
+            "hdgcn_lite_30frames, hdgcn_lite_palm"
         )
 
     print(f"\n{'='*70}")
     print(f"Model: {model_name}")
-    print(f"Input Dim: {in_dim} | Output Dim: {num_classes}")
+    seq_len = getattr(model, "seq_len", STORED_SEQ_LEN)
+    print(f"Input: {seq_len} frames × {in_dim} features | Output Dim: {num_classes}")
     print(f"{'='*70}")
 
     train_augment = build_train_augment(args.augmentation_profile, aug_overrides)
@@ -1859,6 +1915,7 @@ def main() -> None:
         feature_dim=in_dim,
         seed=cfg.seed,
         augment_fn=train_augment,
+        seq_len=seq_len,
     )
     val_loader = build_loader(
         cfg.val_csv,
@@ -1871,6 +1928,7 @@ def main() -> None:
         feature_dim=in_dim,
         seed=cfg.seed,
         augment_fn=None,
+        seq_len=seq_len,
     )
     test_loader = build_loader(
         cfg.test_csv,
@@ -1883,15 +1941,16 @@ def main() -> None:
         feature_dim=in_dim,
         seed=cfg.seed,
         augment_fn=None,
+        seq_len=seq_len,
     )
 
     sample_batch = next(iter(train_loader))
 
     X0 = sample_batch[0]
 
-    if X0.shape[-1] != in_dim:
+    if X0.shape[1:] != (seq_len, in_dim):
         raise RuntimeError(
-            f"Invalid feature dim: {X0.shape}, expected last dim {in_dim}"
+            f"Invalid input shape: {X0.shape}, expected [batch, {seq_len}, {in_dim}]"
         )
 
 
@@ -2060,7 +2119,7 @@ def main() -> None:
         print(f"[EVAL] confusion matrix computation failed (non-fatal): {_ee}")
 
     try:
-        efficiency = measure_model_efficiency(model, in_dim)
+        efficiency = measure_model_efficiency(model, in_dim, seq_len=seq_len)
         print(f"[EFFICIENCY] params={efficiency['param_count']:,} "
               f"size={efficiency['checkpoint_size_mb']:.2f}MB "
               f"cpu_latency_p50={efficiency['cpu_inference_latency_ms']['p50']:.2f}ms")
@@ -2241,6 +2300,7 @@ def main() -> None:
         "config": cfg_json,
         "in_dim": in_dim,
         "feature_dim": in_dim,
+        "seq_len": seq_len,
         "num_classes": num_classes,
         "val_best_f1": best_val_f1,
         "test": {
@@ -2305,6 +2365,379 @@ def main() -> None:
                     print(f"[WARN] Features root not found for sequence length analysis")
             except Exception as e:
                 print(f"[WARN] Sequence length analysis failed: {e}")
+
+
+# TensorFlow mobile training and export
+
+def _write_tensorflow_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def _read_tensorflow_split(directory):
+    meta = json.loads((directory / "split_metadata.json").read_text(encoding="utf-8"))
+    mapping = consume_declared(meta)
+    partitions = {}
+    for name in ("train", "val", "test"):
+        path = directory / f"{name}.csv"
+        if hashlib.sha256(path.read_bytes()).hexdigest() != meta["files"][path.name]["sha256"]:
+            raise ValueError(f"Split does not match its recorded SHA-256: {path}")
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+        if not rows or any(not r["sample_uid"] for r in rows):
+            raise ValueError(f"Empty split or sample ID: {path}")
+        ids = {r["sample_uid"] for r in rows}
+        if len(ids) != len(rows) or any(ids & {r["sample_uid"] for r in old} for old in partitions.values()):
+            raise ValueError(f"Duplicate sample or split overlap: {path}")
+        if {r["class_uid"] for r in rows} != set(mapping):
+            raise ValueError(f"Incomplete class coverage: {path}")
+        partitions[name] = rows
+    partitions_agree(partitions, mapping)
+    labels = {mapping[c["class_uid"]]: {**c, "target_idx": mapping[c["class_uid"]]} for c in meta["classes"]}
+    return meta, partitions, mapping, labels
+
+
+def _load_tensorflow_clips(rows, root, mapping):
+    from processed.train_utils.models.tensorflow_hand_model import FEATURES, FRAMES
+
+    x = np.empty((len(rows), FRAMES, FEATURES), dtype=np.float32)
+    y = np.empty(len(rows), dtype=np.int32)
+    for i, row in enumerate(rows):
+        key = PurePosixPath((row.get("storage_key") or "").strip().replace("\\", "/"))
+        candidates = [root.joinpath(*key.parts[1:])] if key.parts[:1] == ("features",) else []
+        # Older rows can store a Drive "view" suffix instead of the local filename.
+        local_parts = [(row.get(column) or "").strip() for column in ("language", "dialect", "folder_name", "file")]
+        if all(local_parts):
+            candidates.append(root.joinpath(*local_parts))
+        for candidate in candidates:
+            path = candidate.resolve()
+            if path.is_relative_to(root) and path.suffix.lower() == ".npz" and path.is_file():
+                break
+        else:
+            raise FileNotFoundError(f"No local .npz for sample {row['sample_uid']}: {candidates}")
+        with np.load(path, allow_pickle=False) as npz:
+            clip = np.asarray(npz["sequence"], dtype=np.float32)
+        if clip.shape != (FRAMES, FEATURES) or not np.isfinite(clip).all():
+            raise ValueError(f"Invalid sequence in {path}")
+        x[i], y[i] = clip, mapping[row["class_uid"]]
+    return x, y
+
+
+def build_tensorflow_dataset(clips, batch_size, *, seed=None, augment=False):
+    import tensorflow as tf
+
+    from processed.train_utils.models.tensorflow_hand_model import FEATURES, FRAMES
+
+    ds = tf.data.Dataset.from_tensor_slices(clips)
+    if seed is not None:
+        ds = ds.shuffle(len(clips[1]), seed=seed, reshuffle_each_iteration=True)
+    ds = ds.batch(batch_size)
+    if augment:
+        # Mild XYZ jitter and positive depth scaling; keep absent landmarks at zero.
+        # No mirror/rotation that might convert one orientation-sensitive label to another.
+        def jitter(pair, rand):
+            x, y = pair
+            points = tf.reshape(x, (-1, FRAMES, 42, 3))
+            present = tf.reduce_any(tf.not_equal(points, 0), axis=-1, keepdims=True)
+            s = tf.cast(rand, tf.int32)
+            depth = tf.random.stateless_uniform((tf.shape(x)[0], 1, 1, 1), tf.stack((s, 1)), 0.85, 1.15)
+            xyz = tf.concat((points[..., :2], points[..., 2:] * depth), axis=-1)
+            noise = tf.random.stateless_normal(tf.shape(points), tf.stack((s, 2)), stddev=0.008)
+            xyz = tf.where(present, xyz + noise, tf.zeros_like(xyz))
+            return tf.reshape(xyz, (-1, FRAMES, FEATURES)), y
+
+        random = tf.data.Dataset.random(seed=seed, rerandomize_each_iteration=True)
+        ds = tf.data.Dataset.zip((ds, random)).map(jitter, num_parallel_calls=1)
+    opts = tf.data.Options()
+    opts.threading.private_threadpool_size = 2
+    return ds.with_options(opts).prefetch(1)
+
+
+def _tensorflow_scores(y, prediction, labels):
+    k = len(labels)
+    cm = np.bincount(k * y + prediction, minlength=k * k).reshape(k, k)
+    hits = cm.diagonal()
+    denom = cm.sum(axis=0) + cm.sum(axis=1)
+    f1 = np.divide(2 * hits, denom, out=np.zeros(k), where=denom != 0)
+    name = lambda i: labels[int(i)].get("label_original") or labels[int(i)].get("slug") or str(i)
+    pairs = sorted(((int(cm[i, j]), name(i), name(j)) for i in range(k) for j in range(k)
+                    if i != j and cm[i, j]), reverse=True)
+    return {
+        "accuracy": float(hits.sum() / len(y)), "macro_f1": float(f1.mean()),
+        "samples": len(y), "confusion_matrix": cm.tolist(),
+        "top_confusions": [{"true": a, "predicted": b, "count": n} for n, a, b in pairs[:8]],
+    }
+
+
+def _tensorflow_logits(model, x):
+    return np.concatenate([model(x[i:i + 64], training=False).numpy() for i in range(0, len(x), 64)])
+
+
+def _train_tensorflow_round(args, config, augment, name, reason, train, val, labels):
+    import tensorflow as tf
+
+    from processed.train_utils.models.tensorflow_hand_model import build_model
+
+    tf.keras.backend.clear_session()
+    tf.keras.utils.set_random_seed(args.seed)
+    model = build_model(len(labels), config)
+    model.compile(optimizer=tf.keras.optimizers.Adam(learning_rate=0.001),
+                  loss=tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True),
+                  metrics=[tf.keras.metrics.SparseCategoricalAccuracy(name="accuracy")], jit_compile=False)
+    print(f"[{name}] {reason} | {asdict(config)} | aug={augment}", flush=True)
+    start = time.perf_counter()
+    history = model.fit(build_tensorflow_dataset(train, args.batch_size, seed=args.seed, augment=augment),
+                        validation_data=build_tensorflow_dataset(val, args.batch_size), epochs=args.epochs, verbose=2,
+                        callbacks=[tf.keras.callbacks.ReduceLROnPlateau(monitor="val_loss", patience=5,
+                                                                       factor=0.5, min_lr=5e-5),
+                                   tf.keras.callbacks.EarlyStopping(monitor="val_accuracy", mode="max",
+                                                                   patience=8, restore_best_weights=True)]).history
+    elapsed = time.perf_counter() - start
+    best_epoch = int(np.argmax(history["val_accuracy"]))
+    prediction = _tensorflow_logits(model, val[0]).argmax(axis=1)
+    metrics = _tensorflow_scores(val[1], prediction, labels)
+    result = {
+        "round": name, "reason": reason, "config": asdict(config), "augment": augment,
+        "parameters": model.count_params(), "best_epoch": best_epoch + 1,
+        "epochs_run": len(history["val_accuracy"]), "seconds": round(elapsed, 2),
+        "train_accuracy_at_best_epoch": float(history["accuracy"][best_epoch]), "validation": metrics,
+    }
+    print(f"[{name}] val_accuracy={metrics['accuracy']:.4f}, macro_F1={metrics['macro_f1']:.4f}, "
+          f"params={result['parameters']}, top errors={metrics['top_confusions'][:3]}", flush=True)
+    return model, result
+
+
+def _rank_tensorflow_result(result):
+    val = result["validation"]
+    return val["accuracy"], val["macro_f1"], -result["parameters"]
+
+
+def _tensorflow_study_rounds():
+    """Yield each experiment, using completed validation results for later choices."""
+    from processed.train_utils.models.tensorflow_hand_model import MobileConfig
+
+    results = []
+    results.append((yield MobileConfig(), False, "Temporal MobileNet baseline"))
+    results.append((yield MobileConfig(palm=True), False, "Isolate signed palm normals against round 1"))
+    for feature, description in (("bones", "add local bone vectors"), ("attention", "test learned temporal pooling")):
+        parent = max(results, key=_rank_tensorflow_result)
+        config = replace(MobileConfig(**parent["config"]), **{feature: True})
+        results.append((yield config, parent["augment"], f"Keep {parent['round']}; {description}"))
+    parent = max(results, key=_rank_tensorflow_result)
+    width = 32 if parent["validation"]["accuracy"] >= 0.98 else 64
+    results.append((yield replace(MobileConfig(**parent["config"]), width=width), parent["augment"],
+                          f"Keep {parent['round']}; test {'smaller mobile footprint' if width == 32 else 'more capacity for remaining confusions'}"))
+    parent = max(results, key=_rank_tensorflow_result)
+    gap = parent["train_accuracy_at_best_epoch"] - parent["validation"]["accuracy"]
+    config = MobileConfig(**parent["config"])
+    if gap >= 0.04:
+        config = replace(config, dropout=0.25)
+    yield config, True, f"Keep {parent['round']}; train with landmark/depth jitter (train–val gap {gap:.3f})"
+
+
+def verify_tensorflow_export(flatbuffer, kind, test, labels, keras_logits):
+    from ai_edge_litert.interpreter import Interpreter
+
+    interpreter = Interpreter(model_content=flatbuffer, num_threads=1)
+    interpreter.allocate_tensors()
+    input_index = interpreter.get_input_details()[0]["index"]
+    output_index = interpreter.get_output_details()[0]["index"]
+
+    def infer(clip):
+        interpreter.set_tensor(input_index, clip)
+        interpreter.invoke()
+        return interpreter.get_tensor(output_index)
+
+    for _ in range(10):
+        infer(test[0][:1])
+    outputs, latency = [], []
+    for clip in test[0]:
+        start = time.perf_counter()
+        logits = infer(clip[None])
+        latency.append((time.perf_counter() - start) * 1000)
+        outputs.append(logits)
+    actual = np.concatenate(outputs)
+    if not np.isfinite(actual).all():
+        raise ValueError(f"{kind} export produced non-finite outputs")
+    if kind == "float32":
+        np.testing.assert_allclose(actual, keras_logits, atol=2e-4, rtol=2e-4)
+    return {
+        "benchmark_runtime": "LiteRT CPU, default delegates",
+        "wsl_cpu_one_thread_ms_p50": float(np.median(latency)),
+        "wsl_cpu_one_thread_ms_p95": float(np.percentile(latency, 95)),
+        "max_logit_error_vs_keras": float(np.max(np.abs(actual - keras_logits))),
+        "prediction_agreement_vs_keras": float(np.mean(actual.argmax(1) == keras_logits.argmax(1))),
+        "test": _tensorflow_scores(test[1], actual.argmax(1), labels),
+    }
+
+
+def export_tensorflow_model(model, out, test, labels, *, verify_tflite=False, formats=("float32", "float16")):
+    import tensorflow as tf
+    from tensorflow.python.framework.convert_to_constants import convert_variables_to_constants_v2
+
+    from processed.train_utils.models.tensorflow_hand_model import FEATURES, FRAMES
+
+    @tf.function(input_signature=[tf.TensorSpec([1, FRAMES, FEATURES], tf.float32, name="frames")])
+    def serve(frames):
+        return {"logits": model(frames, training=False)}
+
+    keras_logits = _tensorflow_logits(model, test[0])
+    # Freeze Keras variables explicitly: the TensorFlow 2.20 converter can
+    # otherwise leave READ_VARIABLE nodes without initialized resources.
+    frozen = convert_variables_to_constants_v2(serve.get_concrete_function())
+
+    @tf.function(input_signature=[tf.TensorSpec([1, FRAMES, FEATURES], tf.float32, name="frames")])
+    def serve_frozen(frames):
+        return {"logits": frozen(frames)[0]}
+
+    exports = {}
+    with tempfile.TemporaryDirectory(prefix="voya-tf-export-") as directory:
+        tf.saved_model.save(tf.Module(), directory, signatures={"serving_default": serve_frozen.get_concrete_function()})
+        for kind in formats:
+            converter = tf.lite.TFLiteConverter.from_saved_model(directory)
+            converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]
+            if kind == "float16":
+                converter.optimizations = [tf.lite.Optimize.DEFAULT]
+                converter.target_spec.supported_types = [tf.float16]
+            flatbuffer = converter.convert()
+            verification = verify_tensorflow_export(flatbuffer, kind, test, labels, keras_logits) if verify_tflite else {}
+            artifact = out / f"model_{kind}.tflite"
+            artifact.write_bytes(flatbuffer)
+            exports[kind] = {
+                "artifact": artifact.name, "bytes": len(flatbuffer),
+                **verification,
+            }
+    return _tensorflow_scores(test[1], keras_logits.argmax(1), labels), exports
+
+
+def _train_tensorflow(selector):
+    parser = argparse.ArgumentParser(
+        parents=[selector], description="Train and export the TensorFlow mobile classifier.",
+    )
+    parser.add_argument("--split-dir", type=Path, required=True)
+    parser.add_argument("--features_root", "--features-root", type=Path, default=Path("dataset/features"))
+    parser.add_argument("--out_dir", "--out-dir", type=Path)
+    parser.add_argument("--epochs", type=int, default=45)
+    parser.add_argument("--batch_size", "--batch-size", type=int, default=64)
+    parser.add_argument("--seed", type=int, default=42)
+    configuration = parser.add_mutually_exclusive_group()
+    configuration.add_argument("--config-from", type=Path, help="Train one configuration from a previous study.json")
+    configuration.add_argument("--study", action="store_true", help="Compare the six original TensorFlow configurations")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--train-only", action="store_true", help="Save the validation winner; defer export and test")
+    mode.add_argument("--export-from", type=Path, help="Export and test a completed training directory")
+    parser.add_argument("--verify-tflite", action="store_true",
+                        help="Benchmark and verify exported files (requires ai-edge-litert)")
+    device = parser.add_mutually_exclusive_group()
+    device.add_argument("--cpu", dest="device", action="store_const", const="cpu")
+    device.add_argument("--device", choices=("cpu", "cuda"), help="Auto-select GPU or CPU by default")
+    args = parser.parse_args()
+    if args.epochs < 1 or args.batch_size < 1:
+        parser.error("epochs and batch-size must be positive")
+    if args.verify_tflite:
+        if args.train_only:
+            parser.error("--verify-tflite requires export")
+        if find_spec("ai_edge_litert") is None:
+            parser.error("--verify-tflite requires ai-edge-litert")
+    if find_spec("tensorflow") is None:
+        parser.error("tensorflow_hand_model requires TensorFlow. Activate the TensorFlow environment.")
+
+    from zoneinfo import ZoneInfo
+
+    import tensorflow as tf
+
+    from processed.train_utils.models.tensorflow_hand_model import DEFAULT_MOBILE_CONFIG, MobileConfig, build_model
+
+    if tf.keras.backend.backend() != "tensorflow":
+        parser.error("Set KERAS_BACKEND=tensorflow for this trainer")
+    if args.device == "cpu":
+        tf.config.set_visible_devices([], "GPU")
+    gpus = tf.config.get_visible_devices("GPU")
+    if args.device == "cuda" and not gpus:
+        parser.error("--device cuda requested but TensorFlow cannot see a GPU")
+    for gpu in gpus:
+        tf.config.experimental.set_memory_growth(gpu, True)
+    tf.config.threading.set_intra_op_parallelism_threads(4)
+    tf.config.threading.set_inter_op_parallelism_threads(2)
+    print(f"TensorFlow {tf.__version__} | devices: {gpus or 'CPU'}", flush=True)
+
+    meta, rows, mapping, labels = _read_tensorflow_split(args.split_dir)
+    stamp = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).strftime("%Y%m%d_%H%M%S")
+    out = args.export_from or args.out_dir or Path("processed/train_utils/outputs") / f"tf-mobile-{meta['split_id']}-{stamp}"
+    print(f"Output: {out.resolve()}", flush=True)
+    root = args.features_root.resolve()
+    if args.export_from:
+        study = json.loads((out / "training_study.json").read_text(encoding="utf-8"))
+        if study["split_id"] != meta["split_id"] or study["split_files"] != meta["files"]:
+            raise ValueError("Export must use the same split as the completed training study")
+        model = tf.keras.models.load_model(out / "model.keras", compile=False)
+        _finalize_tensorflow(model, out, _load_tensorflow_clips(rows["test"], root, mapping), labels,
+                             study["winner"], args.verify_tflite)
+        return
+
+    out.mkdir(parents=True, exist_ok=False)
+    train, val = [_load_tensorflow_clips(rows[k], root, mapping) for k in ("train", "val")]
+    schedule = None
+    if args.config_from:
+        prior = json.loads(args.config_from.read_text(encoding="utf-8"))["winner"]
+        choice = (MobileConfig(**prior["config"]), prior["augment"], f"Reuse {prior['round']} architecture from prior study")
+    elif args.study:
+        schedule = _tensorflow_study_rounds()
+        choice = next(schedule)
+    else:
+        choice = (DEFAULT_MOBILE_CONFIG, False, "Train the default mobile configuration")
+    results = []
+    winner = None
+    best_weights = None
+    for i in range(1, 7 if schedule else 2):
+        config, augment, reason = choice
+        model, result = _train_tensorflow_round(args, config, augment, f"r{i:02}", reason, train, val, labels)
+        results.append(result)
+        if winner is None or _rank_tensorflow_result(result) > _rank_tensorflow_result(winner):
+            winner = result
+            best_weights = model.get_weights()
+        if schedule and i < 6:
+            choice = schedule.send(result)
+
+    print(f"Selected {winner['round']} on validation.", flush=True)
+    model = build_model(len(labels), MobileConfig(**winner["config"]))
+    model.set_weights(best_weights)
+    checkpoint = out / "model.keras"
+    training_report = out / "training_study.json"
+    model.save(checkpoint)
+    signers = {key: {r.get("canonical_signer_id") for r in part} - {None, ""} for key, part in rows.items()}
+    study = {
+        "split_id": meta["split_id"], "split_files": meta["files"], "split_counts": {k: len(v) for k, v in rows.items()},
+        "train_test_signer_overlap": len(signers["train"] & signers["test"]),
+        "seed": args.seed, "tensorflow": tf.__version__, "keras": tf.keras.__version__,
+        "selection": "validation accuracy, then macro-F1, then fewer parameters",
+        "rounds": results, "winner": winner,
+    }
+    _write_tensorflow_json(training_report, study)
+    if not args.train_only:
+        _finalize_tensorflow(model, out, _load_tensorflow_clips(rows["test"], root, mapping), labels,
+                             winner, args.verify_tflite)
+        checkpoint.unlink()
+        training_report.unlink()
+
+
+def _finalize_tensorflow(model, out, test, labels, winner, verify_tflite):
+    import tensorflow as tf
+
+    with tempfile.TemporaryDirectory(prefix=".export-", dir=out) as directory:
+        staging = Path(directory)
+        # Compare Keras and TFLite on CPU to avoid TensorFloat-32 rounding on GPU.
+        with tf.device("/CPU:0"):
+            test_metrics, exports = export_tensorflow_model(model, staging, test, labels,
+                                                           verify_tflite=verify_tflite, formats=("float16",))
+        artifact = exports["float16"]["artifact"]
+        _write_tensorflow_json(staging / "index_to_label.json", labels)
+        for name in ("index_to_label.json", artifact):
+            (staging / name).replace(out / name)
+    print(f"{winner['round']}: test accuracy={test_metrics['accuracy']:.4f}, macro-F1={test_metrics['macro_f1']:.4f}", flush=True)
+    if verify_tflite:
+        verified = exports["float16"]
+        print(f"TFLite float16: test accuracy={verified['test']['accuracy']:.4f}, "
+              f"p50={verified['wsl_cpu_one_thread_ms_p50']:.3f} ms on WSL CPU", flush=True)
 
 
 if __name__ == "__main__":

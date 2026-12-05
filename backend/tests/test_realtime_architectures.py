@@ -38,7 +38,8 @@ def test_all_trained_architectures_are_servable():
     from processed.train_utils.models import MODEL_REGISTRY
 
     # Registry aliases (hdgcn/hd_gcn) collapse onto the same class as handgcn.
-    trainable = {key for key in MODEL_REGISTRY if key not in ("hdgcn", "hd_gcn")}
+    # The new TFLite variants are CLI-only; web realtime has no TFLite loader.
+    trainable = set(MODEL_REGISTRY) - {"hdgcn", "hd_gcn", "hdgcn_lite_30frames", "hdgcn_lite_palm"}
     servable = set(REALTIME_MAP.values())
     assert trainable <= servable, f"trainable but not servable: {sorted(trainable - servable)}"
 

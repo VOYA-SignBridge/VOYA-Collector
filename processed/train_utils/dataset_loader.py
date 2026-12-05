@@ -22,7 +22,7 @@ except Exception:
 
 
 _FEATURE_DIM_TRUNCATE_WARNED = False
-_EXPECTED_SEQ_LEN = 60
+STORED_SEQ_LEN = 60
 _EXPECTED_FEATURE_DIM = 126
 
 # Feature version. "v1" reads the stored `sequence` exactly as before and is the
@@ -39,6 +39,14 @@ except Exception:  # pragma: no cover - v1 runs must not depend on this
 from . import signer_identity as _signer_identity
 
 _DEFAULT_FEATURE_VERSION = os.environ.get("VOYA_FEATURE_VERSION", "v1").strip() or "v1"
+
+
+def uniform_frame_indices(source_len: int, target_len: int) -> List[int]:
+    """Sample the nearest indices at uniform intervals, including both endpoints."""
+    if not 2 <= target_len <= source_len:
+        raise ValueError(f"target_len must be between 2 and {source_len}, got {target_len}")
+    last = target_len - 1
+    return [(i * (source_len - 1) + last // 2) // last for i in range(target_len)]
 
 
 class MissingRawLandmarks(Exception):
@@ -72,7 +80,12 @@ class NPZSignDataset(Dataset):  # type: ignore[misc]
         augment_fn: Optional[Any] = None,
         class_uid_to_target_idx: Optional[Dict[str, int]] = None,
         feature_version: Optional[str] = None,
+        output_seq_len: int = STORED_SEQ_LEN,
     ) -> None:
+        self._frame_indices = (
+            uniform_frame_indices(STORED_SEQ_LEN, output_seq_len)
+            if output_seq_len != STORED_SEQ_LEN else None
+        )
         self.feature_version = (feature_version or _DEFAULT_FEATURE_VERSION)
         if self.feature_version != "v1" and _fv2 is None:
             raise RuntimeError(
@@ -557,9 +570,9 @@ class NPZSignDataset(Dataset):  # type: ignore[misc]
         # enforce expected temporal-first shape (T, D) without modifying dimensions
         if x.ndim != 2:
             raise ValueError(f"Invalid feature shape {tuple(x.shape)} in {path}; expected 2D (T,D).")
-        if tuple(x.shape) != (_EXPECTED_SEQ_LEN, _EXPECTED_FEATURE_DIM):
+        if tuple(x.shape) != (STORED_SEQ_LEN, _EXPECTED_FEATURE_DIM):
             raise ValueError(
-                f"Invalid feature shape {tuple(x.shape)} in {path}; expected ({_EXPECTED_SEQ_LEN}, {_EXPECTED_FEATURE_DIM})."
+                f"Invalid feature shape {tuple(x.shape)} in {path}; expected ({STORED_SEQ_LEN}, {_EXPECTED_FEATURE_DIM})."
             )
 
         # Cache mảng thô đã qua kiểm tra shape; augmentation/kiểm tra hữu hạn vẫn
@@ -577,7 +590,7 @@ class NPZSignDataset(Dataset):  # type: ignore[misc]
             )
 
             if tuple(x.shape) != (
-                _EXPECTED_SEQ_LEN,
+                STORED_SEQ_LEN,
                 _EXPECTED_FEATURE_DIM
             ):
                 raise ValueError(
@@ -598,10 +611,10 @@ class NPZSignDataset(Dataset):  # type: ignore[misc]
         # `train_tcn` có kiểm ở dòng ~1709, nhưng chỉ trên lô đầu tiên và chỉ
         # khi đi qua trainer. Loader còn được dùng ở chỗ khác — suy luận,
         # `compute_pooled_confusion.py` — và ở đó không có gì cả.
-        if tuple(x.shape) != (_EXPECTED_SEQ_LEN, self.expected_feature_dim):
+        if tuple(x.shape) != (STORED_SEQ_LEN, self.expected_feature_dim):
             raise ValueError(
                 f"feature_version={self.feature_version} phải cho "
-                f"({_EXPECTED_SEQ_LEN}, {self.expected_feature_dim}) "
+                f"({STORED_SEQ_LEN}, {self.expected_feature_dim}) "
                 f"nhưng nhận {tuple(x.shape)} từ {path}"
             )
 
@@ -609,6 +622,11 @@ class NPZSignDataset(Dataset):  # type: ignore[misc]
 
         if not np.isfinite(x).all(): 
             raise ValueError( f"Non-finite values detected in {path}" )
+
+        # Augmentation and geometry still see all stored frames. Apply the
+        # same frame selection to train, validation and test after those steps.
+        if self._frame_indices is not None:
+            x = x[self._frame_indices]
     
         y = self._resolve_target(r)
 

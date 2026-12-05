@@ -47,7 +47,7 @@ def export_tflite(
     output_path: Union[str, Path],
     *,
     sample_input: Optional[torch.Tensor] = None,
-    seq_len: int = 60,
+    seq_len: Optional[int] = None,
     validation_inputs: Iterable[torch.Tensor] = (),
     metadata: Optional[Mapping[str, Any]] = None,
     atol: float = 1e-5,
@@ -57,7 +57,7 @@ def export_tflite(
 
     The source model's weights, device, gradients and train/eval modes are
     untouched. Export operates on an independent CPU float32 evaluation copy.
-    Shapes are FIXED to sample_input (default [1, 60, model.input_dim]).
+    Shapes are FIXED to sample_input (default [1, model.seq_len or 60, model.input_dim]).
 
     Verification covers the sample, zeros, deterministic random data and, for
     hands126, missing left/right hands. Pass preprocessed held-out clips via
@@ -82,6 +82,11 @@ def export_tflite(
     input_dim = getattr(model, "input_dim", None)
     if not isinstance(input_dim, int) or input_dim <= 0:
         raise ValueError("model.input_dim must describe the input features")
+    model_seq_len = getattr(model, "seq_len", None)
+    if seq_len is None:
+        seq_len = model_seq_len if model_seq_len is not None else 60
+    elif model_seq_len is not None and seq_len != model_seq_len:
+        raise ValueError(f"This model requires {model_seq_len} frames, got {seq_len}")
     if sample_input is None:
         if seq_len <= 0:
             raise ValueError("seq_len must be positive")
@@ -92,6 +97,8 @@ def export_tflite(
             raise TypeError("Export inputs must be floating-point tensors")
         if value.ndim != 3 or value.shape[-1] != input_dim or min(value.shape) <= 0:
             raise ValueError("Expected nonempty [batch, frames, model.input_dim]")
+        if model_seq_len is not None and value.shape[1] != model_seq_len:
+            raise ValueError(f"This model requires {model_seq_len} frames, got {value.shape[1]}")
         value = value.detach().cpu().to(torch.float32).contiguous().clone()
         if not torch.isfinite(value).all():
             raise ValueError("Export inputs contain NaN or infinity")
